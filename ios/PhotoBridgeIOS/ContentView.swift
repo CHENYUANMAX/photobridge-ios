@@ -50,7 +50,7 @@ struct ContentView: View {
                         .padding()
                     }
                     .background(Color(.systemGroupedBackground))
-                    .navigationTitle("PhotoBridge 相册助手")
+                    .navigationTitle("PhotoBridge 相册助手 v1.1")
                     .navigationBarTitleDisplayMode(.inline)
                 }
             }

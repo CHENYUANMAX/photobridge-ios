@@ -2,6 +2,7 @@ import Foundation
 import Photos
 import UIKit
 import AVFoundation
+import CoreMedia
 import UniformTypeIdentifiers
 
 // MARK: - Data Models (matching PhotoBridge v1.0 wire protocol)
@@ -648,6 +649,244 @@ final class PhotoLibraryManager {
                 completion(.failure(PhotoBridgeError.userCancelled))
             } else {
                 completion(.failure(error ?? PhotoBridgeError.internalError("删除失败")))
+            }
+        }
+    }
+
+    // MARK: Video Trimming (In-Place Non-Destructive Edit & Lossless Copy)
+
+    private func removeCachedTempFiles(for assetId: String) {
+        let safeKey = assetId.replacingOccurrences(of: "/", with: "_")
+        guard let files = try? FileManager.default.contentsOfDirectory(at: tempMediaDir, includingPropertiesForKeys: nil) else { return }
+        for url in files {
+            if url.lastPathComponent == safeKey || url.lastPathComponent.hasPrefix(safeKey + ".") {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
+    private func exportTrimmedVideo(
+        avAsset: AVAsset,
+        startSeconds: Double,
+        endSeconds: Double,
+        outputURL: URL,
+        completion: @escaping (Result<Double, Error>) -> Void
+    ) {
+        let assetDur = CMTimeGetSeconds(avAsset.duration)
+        let total = (assetDur.isFinite && assetDur > 0) ? assetDur : max(endSeconds, 0.2)
+        let safeStart = max(0.0, min(startSeconds, max(0.0, total - 0.2)))
+        let safeEnd = max(safeStart + 0.2, min(endSeconds, total))
+        let trimmedDuration = safeEnd - safeStart
+
+        let range = CMTimeRange(
+            start: CMTime(seconds: safeStart, preferredTimescale: 600),
+            duration: CMTime(seconds: trimmedDuration, preferredTimescale: 600)
+        )
+
+        func runExport(preset: String, allowFallback: Bool) {
+            try? FileManager.default.removeItem(at: outputURL)
+            guard let exporter = AVAssetExportSession(asset: avAsset, presetName: preset) else {
+                if allowFallback {
+                    runExport(preset: AVAssetExportPresetHighestQuality, allowFallback: false)
+                } else {
+                    completion(.failure(PhotoBridgeError.internalError("无法初始化 iOS 视频剪裁导出器")))
+                }
+                return
+            }
+
+            let ext = outputURL.pathExtension.lowercased()
+            let targetFileType: AVFileType
+            if ext == "mp4" && exporter.supportedFileTypes.contains(.mp4) {
+                targetFileType = .mp4
+            } else if exporter.supportedFileTypes.contains(.mov) {
+                targetFileType = .mov
+            } else if exporter.supportedFileTypes.contains(.mp4) {
+                targetFileType = .mp4
+            } else if let firstType = exporter.supportedFileTypes.first {
+                targetFileType = firstType
+            } else {
+                if allowFallback {
+                    runExport(preset: AVAssetExportPresetHighestQuality, allowFallback: false)
+                } else {
+                    completion(.failure(PhotoBridgeError.internalError("不支持当前视频的剪裁封装格式")))
+                }
+                return
+            }
+
+            exporter.outputURL = outputURL
+            exporter.outputFileType = targetFileType
+            exporter.timeRange = range
+            exporter.shouldOptimizeForNetworkUse = true
+
+            exporter.exportAsynchronously {
+                switch exporter.status {
+                case .completed:
+                    completion(.success(trimmedDuration))
+                case .cancelled:
+                    completion(.failure(PhotoBridgeError.userCancelled))
+                default:
+                    if allowFallback {
+                        runExport(preset: AVAssetExportPresetHighestQuality, allowFallback: false)
+                    } else {
+                        let msg = exporter.error?.localizedDescription ?? "iOS 视频剪裁导出失败"
+                        completion(.failure(PhotoBridgeError.internalError(msg)))
+                    }
+                }
+            }
+        }
+
+        // Prefer instant lossless passthrough for normal video files; fallback to high-quality encode for compositions/Slo-Mo
+        if avAsset is AVURLAsset {
+            runExport(preset: AVAssetExportPresetPassthrough, allowFallback: true)
+        } else {
+            runExport(preset: AVAssetExportPresetHighestQuality, allowFallback: false)
+        }
+    }
+
+    func trimVideo(
+        assetId: String,
+        startSeconds: Double,
+        endSeconds: Double,
+        mode: String,
+        completion: @escaping (Result<[String: Any], Error>) -> Void
+    ) {
+        guard isAuthorized else {
+            completion(.failure(PhotoBridgeError.notAuthorized))
+            return
+        }
+        guard let asset = fetchAsset(by: assetId) else {
+            completion(.failure(PhotoBridgeError.notFound("视频不存在或已被删除")))
+            return
+        }
+        guard asset.mediaType == .video else {
+            completion(.failure(PhotoBridgeError.invalidParameter("仅支持剪裁视频素材")))
+            return
+        }
+        guard endSeconds - startSeconds >= 0.2 else {
+            completion(.failure(PhotoBridgeError.invalidParameter("剪裁保留时长至少需 0.2 秒")))
+            return
+        }
+
+        if mode == "copy" {
+            let vOpts = PHVideoRequestOptions()
+            vOpts.version = .current
+            vOpts.deliveryMode = .highQualityFormat
+            vOpts.isNetworkAccessAllowed = true
+
+            imageManager.requestAVAsset(forVideo: asset, options: vOpts) { avAsset, _, _ in
+                guard let avAsset = avAsset else {
+                    completion(.failure(PhotoBridgeError.internalError("无法加载该视频（若在 iCloud 中请稍候重试）")))
+                    return
+                }
+                let tempOutURL = self.tempMediaDir.appendingPathComponent("trim_\(UUID().uuidString).mov")
+                self.exportTrimmedVideo(
+                    avAsset: avAsset,
+                    startSeconds: startSeconds,
+                    endSeconds: endSeconds,
+                    outputURL: tempOutURL
+                ) { exportResult in
+                    switch exportResult {
+                    case .failure(let err):
+                        try? FileManager.default.removeItem(at: tempOutURL)
+                        completion(.failure(err))
+                    case .success(let trimmedDuration):
+                        let (userCollections, assetToAlbums, _) = self.buildUserAlbumMembership()
+                        let memberAlbumIds = Set(assetToAlbums[asset.localIdentifier] ?? [])
+                        let targetCollections = userCollections.filter { memberAlbumIds.contains($0.localIdentifier) }
+
+                        var newAssetId: String = ""
+                        PHPhotoLibrary.shared().performChanges({
+                            guard let createReq = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: tempOutURL) else {
+                                return
+                            }
+                            createReq.creationDate = asset.creationDate
+                            createReq.location = asset.location
+                            createReq.isFavorite = asset.isFavorite
+                            if let placeholder = createReq.placeholderForCreatedAsset {
+                                newAssetId = placeholder.localIdentifier
+                                for col in targetCollections {
+                                    PHAssetCollectionChangeRequest(for: col)?.addAssets([placeholder] as NSArray)
+                                }
+                            }
+                        }) { success, error in
+                            try? FileManager.default.removeItem(at: tempOutURL)
+                            if success && !newAssetId.isEmpty {
+                                completion(.success([
+                                    "ok": true,
+                                    "mode": "copy",
+                                    "assetId": newAssetId,
+                                    "duration": trimmedDuration
+                                ]))
+                            } else {
+                                completion(.failure(error ?? PhotoBridgeError.internalError("另存剪裁视频到相册失败")))
+                            }
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        // Default: "replace" — In-place non-destructive PhotoKit content edit
+        guard asset.canPerform(.content) else {
+            completion(.failure(PhotoBridgeError.invalidParameter("该视频不支持原位覆盖修改（如共享相册或受保护视频），请改用「另存剪裁版到手机」")))
+            return
+        }
+
+        let inputOpts = PHContentEditingInputRequestOptions()
+        inputOpts.isNetworkAccessAllowed = true
+        // Return false so audiovisualAsset represents the currently visible video version (matching PC preview timeline)
+        inputOpts.canHandleAdjustmentData = { _ in false }
+
+        asset.requestContentEditingInput(with: inputOpts) { contentEditingInput, info in
+            guard let input = contentEditingInput, let avAsset = input.audiovisualAsset else {
+                let err = (info[PHContentEditingInputErrorKey] as? Error)?.localizedDescription ?? "无法打开视频编辑通道（若在 iCloud 中请确认已连接网络）"
+                completion(.failure(PhotoBridgeError.internalError(err)))
+                return
+            }
+
+            let output = PHContentEditingOutput(contentEditingInput: input)
+            let metaDict: [String: Any] = [
+                "start": startSeconds,
+                "end": endSeconds,
+                "version": "1.1"
+            ]
+            let adjDataBytes = (try? JSONSerialization.data(withJSONObject: metaDict)) ?? Data("trim".utf8)
+            output.adjustmentData = PHAdjustmentData(
+                formatIdentifier: "com.photobridge.ios.trim",
+                formatVersion: "1.1",
+                data: adjDataBytes
+            )
+
+            self.exportTrimmedVideo(
+                avAsset: avAsset,
+                startSeconds: startSeconds,
+                endSeconds: endSeconds,
+                outputURL: output.renderedContentURL
+            ) { exportResult in
+                switch exportResult {
+                case .failure(let err):
+                    completion(.failure(err))
+                case .success(let trimmedDuration):
+                    PHPhotoLibrary.shared().performChanges({
+                        let req = PHAssetChangeRequest(for: asset)
+                        req.contentEditingOutput = output
+                    }) { success, error in
+                        if success {
+                            self.removeCachedTempFiles(for: asset.localIdentifier)
+                            completion(.success([
+                                "ok": true,
+                                "mode": "replace",
+                                "assetId": asset.localIdentifier,
+                                "duration": trimmedDuration
+                            ]))
+                        } else if ((error as? PHPhotosError)?.code == .userCancelled) || ((error as NSError?)?.code == 3072) {
+                            completion(.failure(PhotoBridgeError.userCancelled))
+                        } else {
+                            completion(.failure(error ?? PhotoBridgeError.internalError("保存原位剪裁修改失败")))
+                        }
+                    }
+                }
             }
         }
     }

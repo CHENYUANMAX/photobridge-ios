@@ -142,7 +142,7 @@ final class LocalHTTPServer: ObservableObject {
         let ips = Self.getWiFiIPv4Addresses()
         let payload: [String: Any] = [
             "service": "photobridge-ios",
-            "version": "1.0",
+            "version": "1.1",
             "deviceName": UIDevice.current.name,
             "port": Int(Self.defaultHTTPPort),
             "ips": ips,
@@ -334,7 +334,8 @@ final class LocalHTTPServer: ObservableObject {
             sendJSON(conn: conn, status: 200, object: [
                 "ok": true,
                 "service": "photobridge-ios",
-                "version": "1.0",
+                "version": "1.1",
+                "capabilities": ["trim"],
                 "deviceName": UIDevice.current.name,
                 "photoCount": PhotoLibraryManager.shared.totalAssetCount(),
                 "authStatus": PhotoLibraryManager.shared.authorizationStatusString,
@@ -532,6 +533,28 @@ final class LocalHTTPServer: ObservableObject {
                     self.appendLog(fav ? "收藏了 \(cnt) 项" : "取消收藏 \(cnt) 项")
                     self.sendJSON(conn: conn, status: 200, object: ["ok": true, "count": cnt])
                 case .failure(let err):
+                    self.sendJSON(conn: conn, status: 400, object: ["ok": false, "error": err.localizedDescription])
+                }
+            }
+
+        case ("POST", "/api/assets/trim"):
+            let body = parseJSONObject(req.body)
+            let assetId = body["assetId"] as? String ?? ""
+            let startSec = (body["start"] as? NSNumber)?.doubleValue ?? 0.0
+            let endSec = (body["end"] as? NSNumber)?.doubleValue ?? 0.0
+            let mode = (body["mode"] as? String ?? "replace").lowercased()
+            appendLog(mode == "copy" ? "开始无损另存剪裁视频…" : "请求覆盖剪裁原视频，请留意屏幕确认…")
+            pm.trimVideo(assetId: assetId, startSeconds: startSec, endSeconds: endSec, mode: mode) { [weak self] result in
+                guard let self = self else { return }
+                switch result {
+                case .success(let info):
+                    self.appendLog(mode == "copy" ? "已另存剪裁版视频" : "已同步剪裁原视频")
+                    self.sendJSON(conn: conn, status: 200, object: info)
+                case .failure(PhotoBridgeError.userCancelled):
+                    self.appendLog("已取消视频剪裁修改")
+                    self.sendJSON(conn: conn, status: 200, object: ["ok": false, "cancelled": true, "error": "user_cancelled"])
+                case .failure(let err):
+                    self.appendLog("视频剪裁失败：\(err.localizedDescription)")
                     self.sendJSON(conn: conn, status: 400, object: ["ok": false, "error": err.localizedDescription])
                 }
             }
